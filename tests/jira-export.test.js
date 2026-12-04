@@ -52,7 +52,7 @@ test('Net Resolved is signed, informational, and calculated independently for ea
   }
 });
 
-test('exports use current week through today plus exactly four preceding Monday-Sunday weeks',()=>{
+test('table exports use current week through today plus exactly four preceding Monday-Sunday weeks',()=>{
   const f=jiraExportFilters(filters,now),weeks=model.jiraWeeks(f);
   assert.equal(f.start,'2026-10-05');assert.equal(f.end,'2026-11-04');
   assert.deepEqual(weeks.map(w=>[w.start,w.end]),[['2026-10-05','2026-10-11'],['2026-10-12','2026-10-18'],['2026-10-19','2026-10-25'],['2026-10-26','2026-11-01'],['2026-11-02','2026-11-04']]);
@@ -62,7 +62,7 @@ test('exports use current week through today plus exactly four preceding Monday-
   assert.equal(filters.start,'2026-06-01');assert.equal(filters.end,'2026-08-23');
 });
 
-test('exports never precede First Monday and cap projects at the latest five calendar weeks',async()=>{
+test('table exports never precede First Monday and cap projects at the latest five calendar weeks',async()=>{
   for(const [start,total] of [['2026-11-02',1],['2026-10-26',2],['2026-10-19',3],['2026-10-12',4],['2026-10-05',5],['2026-09-28',5]]){
     const input={...filters,start,end:'2026-11-04'},requests=[],progress=[];
     const data=await loadJiraExportData(input,{now,fetchWeek:async request=>{requests.push(request);return row();},onProgress:(count,length)=>progress.push([count,length])});
@@ -74,6 +74,79 @@ test('exports never precede First Monday and cap projects at the latest five cal
     assert.ok(progress.every(([,length])=>length===total));
     assert.equal(input.start,start);
   }
+});
+
+test('trend charts include every week from First Monday through today for both sections and priority groups',async()=>{
+  for(const [start,date,total,end] of [
+    ['2026-11-02',now,1,'2026-11-04'],
+    ['2026-09-28',now,6,'2026-11-04'],
+    ['2026-06-01',now,23,'2026-11-04'],
+    ['2026-06-01',new Date(2026,11,4,12),27,'2026-12-04'],
+    ['2026-06-01',new Date(2027,0,1,12),31,'2027-01-01'],
+  ])for(const section of ['weekly','overall']){
+    const input={...filters,start,end:model.shiftDate(start,6)},original=structuredClone(input),requests=[],progress=[];
+    const data=await loadJiraExportData(input,{section,kind:'trend',now:date,
+      fetchWeek:async request=>{
+        assert.equal(section,'weekly');model.validateJiraFilters(request,{singleWeek:true});
+        requests.push(request);return row();
+      },
+      fetchOverall:async request=>{
+        assert.equal(section,'overall');requests.push(request);
+        return {timeZone:'Asia/Hong_Kong',rows:model.jiraWeeks(request).map(week=>({...week,...cumulativeRow()})).reverse()};
+      },onProgress:(count,length)=>progress.push([count,length])});
+    assert.deepEqual(input,original);
+    assert.equal(data.kind,'trend');assert.equal(data.filters.start,start);assert.equal(data.filters.end,end);
+    assert.equal(data.weeks.length,total);assert.equal(data.rows.size,total);
+    assert.equal(data.weeks[0].start,start);assert.equal(data.weeks.at(-1).end,end);
+    assert.deepEqual(progress.at(-1),[total,total]);
+    assert.equal(requests.length,section==='weekly'?total:Math.ceil(total/26));
+    data.weeks.forEach((week,i)=>assert.equal(week.start,model.shiftDate(start,i*7)));
+    assert.deepEqual(jiraExportIssues(data),[]);
+    for(const group of ['overall','high']){
+      const chart=jiraExportSVG(data,group,'trend').svg;
+      assert.equal((chart.match(/<circle /g)||[]).length,total*5);
+      assert.ok(chart.includes(`${total} ${total===1?'week':'weeks'}  |`));
+      assert.doesNotMatch(chart,/NaN|Infinity|undefined/);
+      const labels=[...chart.matchAll(/<text [^>]*y="511"[^>]*>([^<]+)<\/text>/g)].map(match=>match[1]);
+      assert.ok(labels.length<=16,'Date labels must not crowd long histories');
+      const format=date=>model.dateUTC(date).toLocaleDateString('en-US',{timeZone:'UTC',month:'short',day:'numeric'});
+      assert.equal(labels[0],format(section==='overall'?data.weeks[0].end:start));
+      assert.equal(labels.at(-1),format(section==='overall'?end:data.weeks.at(-1).start));
+      if(end.startsWith('2027'))assert.match(chart,/<text [^>]*y="526"[^>]*>2026<\/text>/);
+      for(const extension of ['png','pdf'])assert.ok(jiraExportFilename(data,group,'trend',extension).endsWith(`${start}-${end}.${extension}`));
+    }
+  }
+});
+
+test('long trend histories preserve moving and fixed JQL dates across API batches',async()=>{
+  for(const section of ['weekly','overall'])for(const jqlDateMode of ['weekly','fixed']){
+    const source={...filters,mode:'jql',jqlDateMode,jqlAnchorStart:'2026-05-25',jql:'project = EX AND created >= "2026-05-25" AND updated >= "2026-05-25" AND summary ~ "2026-05-25"'};
+    const check=request=>{
+      const expected=jqlDateMode==='weekly'?request.start:'2026-05-25';
+      assert.ok(model.jiraQuery(request,'created').includes(`created >= "${expected}"`));
+      const scope=model.jiraScope(request,section==='overall'?'overall':'resolved');
+      assert.ok(scope.includes(`updated >= "${expected}"`));
+      assert.ok(scope.includes('summary ~ "2026-05-25"'));assert.ok(!scope.includes('created >='));
+      assert.equal(request.excludePentest,true);
+    };
+    const data=await loadJiraExportData(source,{section,kind:'trend',now:new Date(2027,0,1,12),
+      fetchWeek:async request=>{check(request);return row();},
+      fetchOverall:async request=>({timeZone:'Asia/Hong_Kong',rows:model.jiraWeeks(request).map(week=>{
+        check(model.jiraWeekRequest(request,week));return {...week,...cumulativeRow()};
+      })})});
+    assert.equal(data.weeks.length,31);
+  }
+});
+
+test('full-history Overall retrieval stops between batches on cancellation or inconsistent timezones',async()=>{
+  const controller=new AbortController();let calls=0;
+  const fetchOverall=async request=>{calls++;return {timeZone:calls===1?'Asia/Hong_Kong':'UTC',rows:model.jiraWeeks(request).map(week=>({...week,...cumulativeRow()}))};};
+  const options={section:'overall',kind:'trend',now:new Date(2027,0,1,12),fetchOverall};
+  await assert.rejects(loadJiraExportData(filters,{...options,signal:controller.signal,onProgress:()=>controller.abort()}),{name:'AbortError'});
+  assert.equal(calls,1);
+  calls=0;
+  await assert.rejects(loadJiraExportData(filters,options),/timezone changed/);
+  assert.equal(calls,2);
 });
 
 test('projects starting in the future do not request or export any earlier weeks',async()=>{
@@ -204,7 +277,7 @@ test('both sections expose separate priority export controls and weekly CSV incl
   assert.match(csv,/"High Priority","3","1","'-2","2"/);
 });
 
-test('Overall exports retrieve true cumulative snapshots once, within the shared project start and five-week limit',async()=>{
+test('Overall table exports retrieve true cumulative snapshots once, within the project start and five-week limit',async()=>{
   for(const [start,total] of [['2026-11-02',1],['2026-10-26',2],['2026-10-12',4],['2026-10-05',5],['2026-09-28',5]]){
     const requests=[];
     const data=await loadJiraExportData({...filters,start,end:'2026-11-04'},{section:'overall',now,

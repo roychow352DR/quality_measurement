@@ -2,7 +2,7 @@
 
 A website for entering project details, weekly and release metrics, and generating quality measurement reports. It includes RAG scoring, QA and Development scores, trend charts, HTML/CSV exports, print-to-PDF layouts, scoring methodology, and a metrics reference.
 
-An optional Jira connection retrieves weekly defect activity and cumulative Overall statistics, with searchable field filters, custom JQL, issue drill-downs, and CSV exports. Weekly tables include informational Net Resolved counts. Both Weekly and Overall provide separate PNG/PDF table and trend-chart exports for All Priorities and High Priority, covering First Monday through today and capped at the latest five weeks. Overall exports preserve cumulative history before that window.
+An optional Jira connection retrieves weekly defect activity and cumulative Overall statistics, with searchable field filters, custom JQL, issue drill-downs, and CSV exports. Weekly tables include informational Net Resolved counts. Both Weekly and Overall provide separate PNG/PDF table and trend-chart exports for All Priorities and High Priority. Trend charts include every week from First Monday (the project start) through today; table exports show up to the latest five weeks. Overall exports preserve cumulative history before that window.
 
 ## Docker Setup
 

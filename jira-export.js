@@ -2,49 +2,66 @@ import {escapeHTML as h} from './report.js';
 import {dateUTC,shiftDate,shiftJqlDates,validateJiraFilters,jiraWeeks,jiraWeekRequest,jiraTableColumns,jiraMetricValue,formatJiraMetric} from './jira-model.js';
 import {jiraOverallExportColumns} from './jira-overall.js';
 
-// Export through today, starting no earlier than the selected First Monday.
-// Once the project spans five weeks, keep only the latest five. Rebase moving
-// JQL dates while preserving their relationship to the original reference week.
-export function jiraExportFilters(input,now=new Date()){
+// Preserve moving JQL dates relative to the original reference week, including
+// when long project histories need multiple API requests.
+function exportRange(filters,start,end){
+  const days=(dateUTC(start)-dateUTC(filters.jqlAnchorStart||filters.start))/86400000;
+  const jql=filters.mode==='jql'&&filters.jqlDateMode==='weekly'?shiftJqlDates(filters.jql,days):filters.jql;
+  return {...filters,start,end,jql,jqlAnchorStart:filters.mode==='jql'?start:''};
+}
+
+// Charts cover the entire project through today. Table exports retain their
+// five-week window. Individual API requests still respect the 26-week limit.
+export function jiraExportFilters(input,now=new Date(),kind='table'){
   const filters=validateJiraFilters(input);
   const end=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
   if(filters.start>end)throw new Error('The project start date (First Monday) is after today. No weeks are available to export.');
   const monday=shiftDate(end,-((dateUTC(end).getUTCDay()+6)%7)),earliest=shiftDate(monday,-28);
-  const start=filters.start>earliest?filters.start:earliest;
-  const days=(dateUTC(start)-dateUTC(filters.jqlAnchorStart||filters.start))/86400000;
-  const jql=filters.mode==='jql'&&filters.jqlDateMode==='weekly'?shiftJqlDates(filters.jql,days):filters.jql;
-  return validateJiraFilters({...filters,start,end,jql,jqlAnchorStart:filters.mode==='jql'?start:''});
+  const start=kind==='trend'||filters.start>earliest?filters.start:earliest;
+  return exportRange(filters,start,end);
 }
 
-export async function loadJiraExportData(input,{section='weekly',fetchWeek,fetchOverall,signal,now=new Date(),onProgress=()=>{}}){
-  const filters=jiraExportFilters(input,now),weeks=jiraWeeks(filters),rows=new Map();
-  if(section==='overall'){
-    signal?.throwIfAborted();
-    const data=await fetchOverall(filters,signal);
-    signal?.throwIfAborted();
-    if(!Array.isArray(data?.rows)||!data.timeZone)throw new Error('Overall statistics returned incomplete snapshots or no cutoff timezone. Please retry.');
-    // Read true cumulative snapshots, including history before the export window.
-    // Weekly activity cannot be summed to reconstruct these counts.
-    for(const week of weeks){
-      const row=data.rows.find(row=>row.start===week.start&&row.end===week.end);
-      rows.set(week.start,row??{error:'The cumulative snapshot for this period is unavailable.'});
-    }
-    onProgress(weeks.length,weeks.length);
-    return {section,filters,weeks,rows,timeZone:data.timeZone,generatedAt:new Date().toISOString()};
+export async function loadJiraExportData(input,{section='weekly',kind='table',fetchWeek,fetchOverall,signal,now=new Date(),onProgress=()=>{}}){
+  const filters=jiraExportFilters(input,now,kind),batches=[],rows=new Map();
+  for(let start=filters.start;start<=filters.end;start=shiftDate(start,182)){
+    const end=[shiftDate(start,181),filters.end].sort()[0];
+    const batch=validateJiraFilters(exportRange(filters,start,end));
+    batches.push({filters:batch,weeks:jiraWeeks(batch)});
   }
+  const weeks=batches.flatMap(batch=>batch.weeks);
+  if(section==='overall'){
+    let timeZone;
+    for(const batch of batches){
+      signal?.throwIfAborted();
+      const data=await fetchOverall(batch.filters,signal);
+      signal?.throwIfAborted();
+      if(!Array.isArray(data?.rows)||!data.timeZone)throw new Error('Overall statistics returned incomplete snapshots or no cutoff timezone. Please retry.');
+      if(timeZone&&timeZone!==data.timeZone)throw new Error('The Jira cutoff timezone changed during retrieval. Please retry.');
+      timeZone=data.timeZone;
+      // Read true cumulative snapshots, including history before the export window.
+      // Weekly activity cannot be summed to reconstruct these counts.
+      for(const week of batch.weeks){
+        const row=data.rows.find(row=>row.start===week.start&&row.end===week.end);
+        rows.set(week.start,row??{error:'The cumulative snapshot for this period is unavailable.'});
+      }
+      onProgress(rows.size,weeks.length);
+    }
+    return {section,kind,filters,weeks,rows,timeZone,generatedAt:new Date().toISOString()};
+  }
+  const requests=batches.flatMap(batch=>batch.weeks.map(week=>jiraWeekRequest(batch.filters,week)));
   let next=0;
   async function worker(){
     while(next<weeks.length){
       signal?.throwIfAborted();
-      const week=weeks[next++];
+      const request=requests[next++];
       let row;
-      try{row=await fetchWeek(jiraWeekRequest(filters,week),signal);}
+      try{row=await fetchWeek(request,signal);}
       catch(error){signal?.throwIfAborted();row={error:error.message};}
-      signal?.throwIfAborted();rows.set(week.start,row);onProgress(rows.size,weeks.length);
+      signal?.throwIfAborted();rows.set(request.start,row);onProgress(rows.size,weeks.length);
     }
   }
   await Promise.all([worker(),worker()]);
-  return {section,filters,weeks,rows,generatedAt:new Date().toISOString()};
+  return {section,kind,filters,weeks,rows,generatedAt:new Date().toISOString()};
 }
 
 export const jiraTrendColumns=[
@@ -131,7 +148,16 @@ function chartSVG(data,group,columns,{x,y,width,height,title,percent=false}){
     const value=step*i,cy=py(value);
     svg+=line(left,cy,right,cy)+text(left-12,cy+5,`${value}${percent?'%':''}`,{size:14,anchor:'end',fill:'#536577'});
   }
-  data.weeks.forEach((week,i)=>{svg+=text(px(i),bottom+25,shortDate(data.section==='overall'?week.end:week.start),{size:14,anchor:'middle',fill:'#536577'});});
+  // Thin only axis labels; every week remains in every plotted series.
+  const tickCount=Math.min(count,Math.floor((right-left)/80)+1);
+  const ticks=new Set(Array.from({length:tickCount},(_,i)=>Math.round(i*(count-1)/Math.max(1,tickCount-1))));
+  const showYear=data.filters.start.slice(0,4)!==data.filters.end.slice(0,4);
+  data.weeks.forEach((week,i)=>{
+    if(!ticks.has(i))return;
+    const date=data.section==='overall'?week.end:week.start;
+    svg+=text(px(i),bottom+25,shortDate(date),{size:14,anchor:'middle',fill:'#536577'});
+    if(showYear)svg+=text(px(i),bottom+40,date.slice(0,4),{size:12,anchor:'middle',fill:'#536577'});
+  });
   columns.forEach((m,series)=>{
     let path='',connected=false;
     data.weeks.forEach((week,i)=>{

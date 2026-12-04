@@ -60,7 +60,7 @@
 .jira-count.outstanding{background:#fbf2e7;color:#986122}
 @media print{.jira-section-nav,[data-jira-action=overall-csv]{display:none!important}[data-stats-section=overall] .jira-stats-table{min-width:0}.jira-stat-heading{break-after:avoid}}
 
-/* Derived weekly counts and the five-week export preview. */
+/* Derived weekly counts and the table / trend export preview. */
 [data-stats-section=weekly] .jira-stats-table{min-width:1170px}
 .jira-net-resolved{display:inline-flex;flex-direction:column;gap:5px;min-width:88px;color:var(--navy);font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
 .jira-net-resolved small{font-size:10px;font-weight:400;color:var(--muted);white-space:nowrap}
